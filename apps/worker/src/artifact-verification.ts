@@ -10,8 +10,15 @@ export type VerifiedClaim = ClaimedSubmission & { [verifiedClaim]: true; artifac
 export async function verifyClaim(
   claim: ClaimedSubmission, reader: ArtifactReader, signal: AbortSignal, now: () => string,
 ): Promise<VerifiedClaim> {
+  const { submission, artifact } = await verifySubmissionArtifact(claim.submission, reader, signal);
+  return { ...claim, submission, artifact, verifiedAt: now(), [verifiedClaim]: true };
+}
+
+export async function verifySubmissionArtifact(
+  input: ClaimedSubmission['submission'], reader: ArtifactReader, signal: AbortSignal,
+) {
   signal.throwIfAborted();
-  const parsed = SubmissionSchema.safeParse(claim.submission);
+  const parsed = SubmissionSchema.safeParse(input);
   if (!parsed.success || parsed.data.recordVersion !== 2 || !parsed.data.artifact) {
     throw new ArtifactIntegrityError('Missing or unsupported version 2 submission evidence.');
   }
@@ -33,7 +40,7 @@ export async function verifyClaim(
   // Bind even an injected reader's bytes to the accepted receipt before journalling.
   const verified = await verifyArtifactBytes(artifact.bytes, receipt);
   signal.throwIfAborted();
-  return { ...claim, submission, artifact: verified, verifiedAt: now(), [verifiedClaim]: true };
+  return { submission, artifact: verified };
 }
 
 export async function verifyJournalArtifact(job: LocalPrintJob, expectedReceiptJson: string | null): Promise<ExecutionEvidence> {

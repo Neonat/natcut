@@ -23,7 +23,7 @@ function boundedInteger(value: string | undefined, fallback: number, minimum: nu
   return parsed;
 }
 
-export function readCloudWorkerConfig(environment: RuntimeEnvironment): CloudWorkerConfig {
+export function readCloudWorkerTarget(environment: RuntimeEnvironment) {
   const selection = resolveWorkerFirestoreSelection(environment);
   if (selection.projectId !== 'sprout-dev-66f08' || selection.databaseId !== 'natcut') {
     throw new Error('Production requires NATCUT_PROJECT_ID=sprout-dev-66f08 and NATCUT_DATABASE_ID=natcut.');
@@ -34,10 +34,6 @@ export function readCloudWorkerConfig(environment: RuntimeEnvironment): CloudWor
   for (const name of ['STORAGE_EMULATOR_HOST', 'FIREBASE_STORAGE_EMULATOR_HOST']) {
     if (environment[name] !== undefined) throw new Error('Production must not use ' + name);
   }
-  const sqlitePath = environment.NATCUT_SQLITE_PATH;
-  if (!sqlitePath || !path.isAbsolute(sqlitePath) || sqlitePath === ':memory:' || sqlitePath.includes('::memory:')) {
-    throw new Error('NATCUT_SQLITE_PATH must be a durable absolute path, not an in-memory or relative database.');
-  }
   const workerId = environment.NATCUT_WORKER_ID?.trim();
   if (!workerId || !/^[a-zA-Z0-9][a-zA-Z0-9_-]{2,63}$/.test(workerId)) {
     throw new Error('NATCUT_WORKER_ID must be 3-64 letters, numbers, underscores, or hyphens.');
@@ -46,8 +42,22 @@ export function readCloudWorkerConfig(environment: RuntimeEnvironment): CloudWor
     projectId: selection.projectId,
     databaseId: selection.databaseId,
     artifactBucket: NATCUT_ARTIFACT_BUCKET,
-    sqlitePath,
     workerId,
+  } as const;
+}
+
+export function readCloudWorkerJournalPath(environment: RuntimeEnvironment): string {
+  const sqlitePath = environment.NATCUT_SQLITE_PATH;
+  if (!sqlitePath || !path.isAbsolute(sqlitePath) || sqlitePath.includes('::memory:')) {
+    throw new Error('NATCUT_SQLITE_PATH must be a durable absolute path, not an in-memory or relative database.');
+  }
+  return sqlitePath;
+}
+
+export function readCloudWorkerConfig(environment: RuntimeEnvironment): CloudWorkerConfig {
+  return {
+    ...readCloudWorkerTarget(environment),
+    sqlitePath: readCloudWorkerJournalPath(environment),
     pollIntervalMs: boundedInteger(environment.NATCUT_POLL_INTERVAL_MS, 2_000, 500, 30_000, 'NATCUT_POLL_INTERVAL_MS'),
     simulationPhaseDelayMs: boundedInteger(
       environment.NATCUT_SIMULATION_PHASE_DELAY_MS,

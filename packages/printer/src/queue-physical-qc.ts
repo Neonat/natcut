@@ -17,11 +17,11 @@ export type QueuePhysicalPass = {
 export class QueuePhysicalQcJournal {
   private readonly database: Database.Database;
 
-  constructor(file: string) {
-    this.database = openTransportJournalDatabase(file, true);
+  constructor(file: string, { readOnly = false } = {}) {
+    this.database = openTransportJournalDatabase(file, true, readOnly);
     try {
       this.database.prepare('SELECT submissionId FROM transport_attempts LIMIT 0').all();
-      this.database.exec(`CREATE TABLE IF NOT EXISTS queue_physical_pass (
+      if (!readOnly) this.database.exec(`CREATE TABLE IF NOT EXISTS queue_physical_pass (
         submissionId TEXT PRIMARY KEY NOT NULL REFERENCES transport_attempts(submissionId),
         recordJson TEXT NOT NULL
       )`);
@@ -31,20 +31,23 @@ export class QueuePhysicalQcJournal {
     }
   }
 
-  private requireCompleteAttempt(submissionId: string, evidenceHash: string) {
+  private readAttempt(submissionId: string, evidenceHash: string) {
     const raw = this.database.prepare('SELECT * FROM transport_attempts WHERE submissionId = ?').get(submissionId);
     if (!raw) throw new Error('The exact transport attempt is missing.');
     const { attempt, expectedFrames } = parseTransportAttemptRow(raw);
-    if (attempt.evidenceHash !== evidenceHash || attempt.phase !== 'needs_reconciliation' ||
-        attempt.reason !== 'physical_observation_required' || attempt.printerJobId === null ||
-        attempt.pendingKind !== null || attempt.pendingIndex !== null ||
-        attempt.acknowledgedFrames !== expectedFrames) {
-      throw new Error('Physical pass requires the exact fully acknowledged transport attempt.');
+    if (attempt.evidenceHash !== evidenceHash) {
+      throw new Error('The transport attempt differs from the exact worker evidence.');
     }
-    return attempt;
+    const canRecordPass = attempt.phase === 'needs_reconciliation' && attempt.reason === 'physical_observation_required' &&
+      attempt.printerJobId !== null && attempt.pendingKind === null && attempt.pendingIndex === null &&
+      attempt.acknowledgedFrames === expectedFrames;
+    return { attempt, expectedFrames, canRecordPass };
   }
 
   private readPass(submissionId: string, evidenceHash: string, printerJobId: number): QueuePhysicalPass | null {
+    if (!this.database.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'queue_physical_pass'").get()) {
+      return null;
+    }
     const existing = this.database.prepare('SELECT recordJson FROM queue_physical_pass WHERE submissionId = ?')
       .get(submissionId) as { recordJson: string } | undefined;
     if (!existing) return null;
@@ -61,20 +64,27 @@ export class QueuePhysicalQcJournal {
     return parsed;
   }
 
-  getPass(submissionId: string, evidenceHash: string): QueuePhysicalPass | null {
-    const attempt = this.requireCompleteAttempt(submissionId, evidenceHash);
-    return this.readPass(submissionId, evidenceHash, attempt.printerJobId!);
+  inspect(submissionId: string, evidenceHash: string) {
+    return this.database.transaction(() => {
+      const { attempt, expectedFrames, canRecordPass } = this.readAttempt(submissionId, evidenceHash);
+      const { printerJobId, phase, reason, acknowledgedFrames } = attempt;
+      const pass = canRecordPass && printerJobId !== null ? this.readPass(submissionId, evidenceHash, printerJobId) : null;
+      return { printerJobId, phase, reason, acknowledgedFrames, expectedFrames, canRecordPass, pass };
+    })();
   }
 
   recordPass(submissionId: string, evidenceHash: string, observedAt: string): QueuePhysicalPass {
     return this.database.transaction(() => {
-      const attempt = this.requireCompleteAttempt(submissionId, evidenceHash);
-      const existing = this.readPass(submissionId, evidenceHash, attempt.printerJobId!);
+      const { attempt, canRecordPass } = this.readAttempt(submissionId, evidenceHash);
+      if (!canRecordPass || attempt.printerJobId === null) {
+        throw new Error('Physical pass requires the exact fully acknowledged transport attempt.');
+      }
+      const existing = this.readPass(submissionId, evidenceHash, attempt.printerJobId);
       if (existing) return existing;
       if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(observedAt) ||
           new Date(observedAt).toISOString() !== observedAt) throw new Error('Invalid observation time.');
       const pass: QueuePhysicalPass = {
-        recordVersion: 1, submissionId, evidenceHash, printerJobId: attempt.printerJobId!, observedAt,
+        recordVersion: 1, submissionId, evidenceHash, printerJobId: attempt.printerJobId, observedAt,
         transport: 'passed', cutAlignment: 'passed', kissCut: 'passed',
         printQuality: 'passed', ribbonRegistration: 'passed',
       };

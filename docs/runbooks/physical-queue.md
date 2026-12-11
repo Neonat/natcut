@@ -1,8 +1,38 @@
 # Mac physical queue handoff
 
-The cloud submission service only queues immutable jobs. On the booth Mac, use the one-shot physical worker for one named submission after confirming a fresh 4×7 sheet is loaded and reviewing the offline JPEG and PLT. Never use `worker:cloud:sim` for a live order: it advances statuses with no physical printer.
+## Print the next ticket
 
-Set these variables to the production NatCut resources and durable local files. Keep the same worker ID and paths when recovering this ticket. Give each new ticket a fresh `NATCUT_SQLITE_PATH`; a prior ticket's journal must never be reused for a new physical send:
+Run this in Terminal on the booth Mac with its NatCut worker credentials:
+
+~~~sh
+npm run worker:cloud:physical -- --action next
+~~~
+
+1. Check the ticket number and artwork in Preview. The visitor can still leave the queue while the preview is open.
+2. Load a fresh 4×7 sticker sheet and type the displayed `PRINT` confirmation. The worker reserves the slot only if the preview still matches the head of the queue.
+3. Once the sheet ejects, check colour registration, cut alignment, and whether the stickers peel cleanly. Type the displayed `PASS` confirmation when all three pass. The app shows the ticket as ready after the cloud acknowledges it.
+
+The command handles one ticket at a time. Run it again for the next sheet. It uses the `devfest-macbook` worker ID and keeps each worker journal and its transport checkpoints under `~/Library/Application Support/NatCut` by default. Keep the same worker ID and journal paths when recovering a ticket.
+
+## Inspect or finish an existing ticket
+
+The guided command prints the submission ID if a ticket needs attention. Use that ID to inspect the local transfer and QC without connecting to Firebase or the printer:
+
+~~~sh
+npm run worker:cloud:physical -- --action inspect --submission <id>
+~~~
+
+After a fully acknowledged upload, resume inspection or sync a recorded pass with:
+
+~~~sh
+npm run worker:cloud:physical -- --action review --submission <id>
+~~~
+
+The review action opens no USB session. A pass recorded during an outage stays on the Mac, so running `review` again only syncs the existing result. If framing or physical quality is uncertain, keep the ticket on hold and preserve both journals. Use the physical worker for live orders and the simulator for rehearsals.
+
+## Send an exact packet
+
+Set these variables to use the original hash based commands. Give each submission its own worker SQLite file.
 
 ```sh
 export NATCUT_PROJECT_ID=sprout-dev-66f08

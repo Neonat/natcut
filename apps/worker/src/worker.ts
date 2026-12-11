@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { ArtifactIntegrityError, type ArtifactReader } from '@natcut/artifacts';
 import { verifyClaim, verifyJournalArtifact } from './artifact-verification.ts';
-import { InvalidClaimError, UnexpectedSubmissionError, type CloudQueue, type CompletionEvidence } from './cloud-queue.ts';
+import {
+  InvalidClaimError, QueuePreviewChangedError, UnexpectedSubmissionError,
+  type CloudQueue, type CompletionEvidence, type ReviewedQueueHead,
+} from './cloud-queue.ts';
 import { safelyExecutableStates, type JobStore, type LocalJobState, type LocalPrintJob } from './job-store.ts';
 import type { PhysicalExecutor } from './simulated-printer.ts';
 
@@ -168,6 +171,7 @@ export async function runWorkerOnce(deps: WorkerDependencies): Promise<WorkerRes
 
 export async function prepareNextWorkerJob(
   deps: Omit<WorkerDependencies, 'executor'>,
+  { recoverCompletion = true, reviewedHead }: { recoverCompletion?: boolean; reviewedHead?: ReviewedQueueHead } = {},
 ): Promise<{ kind: 'prepared'; job: PreparedJob } | WorkerResult> {
   const now = deps.now ?? (() => new Date().toISOString());
   try {
@@ -181,6 +185,7 @@ export async function prepareNextWorkerJob(
     // response may be lost, but only the exact persisted cloud completion fence confirms it.
     const pendingIntents = deps.store.listPendingPublicStatuses();
     if (pendingIntents.length > 0) {
+      if (!recoverCompletion) return { kind: 'needs_reconciliation', submissionId: pendingIntents[0]!.submissionId };
       const recoveryToken = randomUUID();
       if (!deps.store.tryAcquireExecutionGuard(recoveryToken, process.pid)) {
         return { kind: 'busy', submissionId: pendingIntents[0]!.submissionId };
@@ -223,7 +228,7 @@ export async function prepareNextWorkerJob(
         const held = deps.store.listBlockingSubmissionIds()[0];
         if (held) return { kind: 'needs_reconciliation', submissionId: held };
       }
-      const claim = await deps.cloud[method](deps.workerId, deps.expectedSubmissionId);
+      const claim = await deps.cloud[method](deps.workerId, reviewedHead ?? deps.expectedSubmissionId);
       if (!claim) continue;
       const submissionId = claim.submission.id;
       if (deps.store.hasLiveExecutionGuard()) return { kind: 'busy', submissionId };
@@ -251,7 +256,7 @@ export async function prepareNextWorkerJob(
         const { eventId, queueNumber, manifestHash, geometryReportJson, artifactReceiptJson } = job;
         return { kind: 'prepared', job: { submissionId, eventId, queueNumber, manifestHash, geometryReportJson, artifactReceiptJson } };
       }
-      if (method !== 'recoverClaim' || job.state !== 'ready') return { kind: 'needs_reconciliation', submissionId };
+      if (!recoverCompletion || method !== 'recoverClaim' || job.state !== 'ready') return { kind: 'needs_reconciliation', submissionId };
       if (claim.submission.publicStatus !== 'printing') return { kind: 'needs_reconciliation', submissionId };
       deps.store.stagePublicStatus(submissionId, 'ready', job.stateChangedAt);
       const unpublished = await publishVerifiedReady(deps.store, deps.cloud, deps.workerId, submissionId);
@@ -261,6 +266,9 @@ export async function prepareNextWorkerJob(
   } catch (error) {
     if (error instanceof UnexpectedSubmissionError) {
       return { kind: 'failed', submissionId: error.actualSubmissionId, error: error.message };
+    }
+    if (error instanceof QueuePreviewChangedError) {
+      return { kind: 'failed', submissionId: error.submissionId, error: error.message };
     }
     if (!(error instanceof InvalidClaimError)) throw error;
     return { kind: deps.store.holdArtifact(error.submissionId, now(), error.message), submissionId: error.submissionId };

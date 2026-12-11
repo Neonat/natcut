@@ -11,7 +11,11 @@ import { JobStore } from '../src/job-store.ts';
 import { prepareNextWorkerJob, runLocalJob } from '../src/worker.ts';
 import { SqliteTransportAttemptJournal } from '../../../packages/printer/src/transport-attempt.ts';
 import { QueuePhysicalQcJournal } from '../../../packages/printer/src/queue-physical-qc.ts';
-import { assertFreshPhysicalSendJournal, completeObservedPhysicalJob, PhysicalQueueExecutor, printerIsIdle, transportJournalPath } from '../../../scripts/physical-queue-bridge.ts';
+import {
+  assertFreshPhysicalSendJournal, completeObservedPhysicalJob, inspectPhysicalQueueJob,
+  PhysicalQueueExecutor, printerIsIdle, transportJournalPath,
+} from '../../../scripts/physical-queue-bridge.ts';
+import { reviewPhysicalTicket, runGuidedPhysicalTicket } from '../../../scripts/physical-queue-operator.ts';
 import { submission } from './fixtures/submission.ts';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -72,7 +76,27 @@ async function fixture() {
   };
   const cleanup = async () => { store.close(); await rm(directory, { recursive: true, force: true }); };
   return { id, directory, store, cloud, reader, transport, session, openSession, inspectSession,
-    journalDirectory, expected, prepared, cleanup };
+    journalDirectory, expected, prepared, claim, cleanup };
+}
+
+function guided(fixture, onPreview, onReview) {
+  const { directory, journalDirectory, reader, claim, cloud, openSession, inspectSession, transport } = fixture;
+  const journal = path.join(directory, 'guided-worker.sqlite');
+  cloud.inspectNextSubmission = vi.fn(async () => ({
+    kind: 'queued', submission: { ...claim.submission, publicStatus: 'queued' },
+  }));
+  cloud.recoverClaim.mockResolvedValueOnce(null);
+  cloud.claimNextSubmission.mockResolvedValue(claim);
+  return {
+    journal,
+    options: {
+      cloud, workerId: 'mac-1', journalDirectory, openSession, inspectSession,
+      artifactReader: { read: vi.fn(reader.read) },
+      createTransport: () => transport,
+      openStore: vi.fn(async () => new JobStore(journal)),
+      onPreview, onReview, onTransfer: vi.fn(),
+    },
+  };
 }
 
 describe('physical queue bridge', () => {
@@ -181,10 +205,60 @@ describe('physical queue bridge', () => {
       });
       expect(await runLocalJob({ workerId: 'mac-1', cloud: f.cloud, store: f.store,
         executor, artifactReader: f.reader }, f.prepared)).toEqual({ kind: 'needs_reconciliation', submissionId: f.id });
+      expect(await inspectPhysicalQueueJob({ store: f.store, workerId: 'mac-1', journalDirectory: f.journalDirectory }, f.id))
+        .toMatchObject({ reason: 'frame_acknowledgement_unknown', acknowledgedFrames: 0, canRecordPass: false, pass: null });
       await expect(completeObservedPhysicalJob({ store: f.store, cloud: f.cloud, workerId: 'mac-1',
         journalDirectory: f.journalDirectory, expected: f.expected })).rejects.toThrow(/fully acknowledged/);
       expect(f.cloud.completeExecution).not.toHaveBeenCalled();
       expect(f.store.getBySubmissionId(f.id).state).toBe('needs_reconciliation');
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  it('shows the exact JPEG before claiming and keeps the ticket queued when the operator skips it', async () => {
+    const f = await fixture();
+    try {
+      const { options } = guided(f, async preview => {
+        expect(preview.queueNumber).toBe(f.claim.submission.queueNumber);
+        expect(sha(preview.jpeg)).toBe(f.expected.jpegSha256);
+        expect(preview.cutPaths).toBe(1);
+        expect(f.cloud.claimNextSubmission).not.toHaveBeenCalled();
+        expect(f.openSession).not.toHaveBeenCalled();
+        return false;
+      }, vi.fn());
+      expect(await runGuidedPhysicalTicket(options)).toEqual({ kind: 'print_not_confirmed' });
+      expect(options.openStore).not.toHaveBeenCalled();
+      expect(f.transport.declareCombo).not.toHaveBeenCalled();
+      expect(options.onReview).not.toHaveBeenCalled();
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  it('records physical QC offline and syncs the same completion without reprinting or asking twice', async () => {
+    const f = await fixture();
+    try {
+      f.cloud.completeExecution.mockRejectedValueOnce(new Error('Cloud unavailable'));
+      const onReview = vi.fn(async review => {
+        expect(review.printerJobId).toBe(37);
+        expect(f.cloud.completeExecution).not.toHaveBeenCalled();
+        return true;
+      });
+      const { options, journal } = guided(f, async () => true, onReview);
+      expect(await runGuidedPhysicalTicket(options)).toEqual({ kind: 'waiting_for_cloud', submissionId: f.id });
+      expect(options.artifactReader.read).toHaveBeenCalledTimes(1);
+      expect(f.cloud.claimNextSubmission).toHaveBeenCalledWith('mac-1', expect.objectContaining({
+        submissionId: f.id, queueNumber: f.claim.submission.queueNumber, receipt: f.claim.submission.artifact,
+      }));
+      const store = new JobStore(journal, { existingOnly: true });
+      try {
+        expect(store.listPendingPublicStatuses()).toHaveLength(1);
+        const repeatedPrompt = vi.fn();
+        expect(await reviewPhysicalTicket({ ...options, store, onReview: repeatedPrompt }, f.id))
+          .toEqual({ kind: 'completed', submissionId: f.id });
+        expect(repeatedPrompt).not.toHaveBeenCalled();
+        expect(f.cloud.completeExecution.mock.calls[1]).toEqual(f.cloud.completeExecution.mock.calls[0]);
+        expect(store.listPendingPublicStatuses()).toEqual([]);
+      } finally { store.close(); }
+      expect(onReview).toHaveBeenCalledTimes(1);
+      expect(f.transport.declareCombo).toHaveBeenCalledTimes(1);
     } finally { await f.cleanup(); }
   }, 30_000);
 
