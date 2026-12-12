@@ -37,7 +37,11 @@ test('cloud worker entrypoint reaches its production boundary before creating a 
 test('guided physical actions refuse piped approval before opening a production connection', async () => {
   const cwd = path.resolve(import.meta.dirname, '..');
   const env = { ...process.env, NATCUT_PROJECT_ID: 'demo-natcut' };
-  for (const args of [['--action', 'next'], ['--action', 'review', '--submission', 'physical-fixture']]) {
+  for (const args of [
+    ['--action', 'next'],
+    ['--action', 'booth'],
+    ['--action', 'review', '--submission', 'physical-fixture'],
+  ]) {
     await assert.rejects(
       execFileAsync(process.execPath, ['--import', 'tsx', 'scripts/physical-queue-worker.ts', ...args], { cwd, env }),
       { stderr: /interactive terminal/ },

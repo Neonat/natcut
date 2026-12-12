@@ -220,10 +220,10 @@ The simulator rehearsal covers pickup, privacy, recovery and serialized queue be
 ```bash
 gcloud auth application-default login \
   --impersonate-service-account=natcut-worker@sprout-dev-66f08.iam.gserviceaccount.com
-npm run worker:cloud:physical -- --action next
+npm run worker:cloud:physical -- --action booth
 ```
 
-On the printer Mac, the physical worker previews the current ticket, asks for a loaded sheet, and records the operator's physical inspection before marking the order ready. For recovery, see the [physical queue runbook](docs/runbooks/physical-queue.md). Use `npm run rehearsal:sim` for a local rehearsal.
+Keep this terminal open during a demo. The Mac listens for new tickets, previews one sheet at a time, and asks the operator to confirm the loaded sheet and inspect the result. For startup and recovery, see the [physical queue runbook](docs/runbooks/physical-queue.md). Use `npm run rehearsal:sim` for a local rehearsal.
 
 Run verification independently:
 

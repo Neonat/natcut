@@ -1,12 +1,14 @@
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import { ArtifactIntegrityError, type ArtifactReader } from '@natcut/artifacts/reader';
+import type { Submission } from '@natcut/domain';
 import { preparePhysicalArtifacts } from '@natcut/printer';
 import { verifySubmissionArtifact } from '../apps/worker/src/artifact-verification.ts';
 import type { CloudQueue, QueueInspection } from '../apps/worker/src/cloud-queue.ts';
 import type { JobStore } from '../apps/worker/src/job-store.ts';
 import {
-  completeObservedPhysicalJob, inspectPhysicalQueueJob, physicalExpectation,
+  checkPhysicalPrinter, completeObservedPhysicalJob, inspectPhysicalQueueJob, physicalExpectation,
   sendPhysicalQueueJob, type PhysicalConnection,
 } from './physical-queue-bridge.ts';
 
@@ -39,24 +41,32 @@ export async function reviewPhysicalTicket(options: ReviewOptions, submissionId:
   return completeObservedPhysicalJob({ ...options, expected: review.expected });
 }
 
-export async function runGuidedPhysicalTicket(options: Omit<ReviewOptions, 'store' | 'cloud'> & PhysicalConnection & {
+type GuidedPhysicalOptions = Omit<ReviewOptions, 'store' | 'cloud'> & PhysicalConnection & {
   cloud: CloudQueue & { inspectNextSubmission(): Promise<QueueInspection> };
   artifactReader: ArtifactReader;
   openStore: (submissionId: string) => Promise<JobStore>;
   onPreview: (sheet: { queueNumber: number; jpeg: Uint8Array; cutPaths: number }) => Promise<boolean>;
   onTransfer: (queueNumber: number) => void;
-}) {
+};
+
+export async function runGuidedPhysicalTicket(options: GuidedPhysicalOptions) {
   const head = await options.cloud.inspectNextSubmission();
-  if (head.kind !== 'queued') return head;
-  const { submission, artifact } = await verifySubmissionArtifact(head.submission, options.artifactReader, AbortSignal.timeout(30_000));
+  return head.kind === 'queued' ? runQueuedTicket(options, head.submission) : head;
+}
+
+async function runQueuedTicket(options: GuidedPhysicalOptions, input: Submission, signal?: AbortSignal) {
+  const timeout = AbortSignal.timeout(30_000);
+  const { submission, artifact } = await verifySubmissionArtifact(
+    input, options.artifactReader, signal ? AbortSignal.any([signal, timeout]) : timeout,
+  );
   if (!validPhysicalSubmissionId(submission.id)) throw new Error('The queue head has an invalid submission ID.');
   const artifacts = await preparePhysicalArtifacts(artifact);
   const expected = physicalExpectation(submission.id, submission.manifestHash, artifacts);
-  if (!await options.onPreview({
+  if (signal?.aborted || !await options.onPreview({
     queueNumber: submission.queueNumber,
     jpeg: new Uint8Array(artifacts.print.bytes),
     cutPaths: artifacts.cut.stats.pathCount,
-  })) return { kind: 'print_not_confirmed' } as const;
+  }) || signal?.aborted) return { kind: 'print_not_confirmed' } as const;
 
   const store = await options.openStore(submission.id);
   try {
@@ -82,8 +92,53 @@ export async function runGuidedPhysicalTicket(options: Omit<ReviewOptions, 'stor
       } as const;
     }
     options.onTransfer(submission.queueNumber);
+    if (signal?.aborted) return { kind: 'quality_not_confirmed', submissionId: submission.id } as const;
     return await reviewPhysicalTicket({ ...options, store }, submission.id);
   } finally {
     store.close();
+  }
+}
+
+type BoothStatus =
+  | { kind: 'listening' }
+  | { kind: 'held'; submissionId: string | null }
+  | { kind: 'completed'; submissionId: string };
+
+export async function runPhysicalBooth(options: GuidedPhysicalOptions, control: {
+  signal: AbortSignal;
+  onState: (state: BoothStatus) => void;
+  wait?: (signal: AbortSignal) => Promise<void>;
+}) {
+  const { signal, onState, wait = (signal) => delay(5_000, undefined, { signal }) } = control;
+  let listening = false;
+  let heldSubmission: string | null | undefined;
+  while (!signal.aborted) {
+    const head = await options.cloud.inspectNextSubmission();
+    if (signal.aborted) return;
+    if (head.kind === 'held') {
+      if (head.submissionId !== heldSubmission) onState(head);
+      heldSubmission = head.submissionId;
+      listening = false;
+    } else if (head.kind === 'empty') {
+      heldSubmission = undefined;
+      if (!listening) {
+        await checkPhysicalPrinter(options);
+        if (signal.aborted) return;
+        onState({ kind: 'listening' });
+        listening = true;
+      }
+    } else {
+      heldSubmission = undefined;
+      listening = false;
+      const outcome = await runQueuedTicket(options, head.submission, signal);
+      if (outcome.kind !== 'completed') return outcome;
+      onState(outcome);
+      continue;
+    }
+    try {
+      await wait(signal);
+    } catch (cause) {
+      if (!(signal.aborted && cause instanceof Error && cause.name === 'AbortError')) throw cause;
+    }
   }
 }

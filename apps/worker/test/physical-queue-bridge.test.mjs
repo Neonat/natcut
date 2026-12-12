@@ -15,7 +15,7 @@ import {
   assertFreshPhysicalSendJournal, completeObservedPhysicalJob, inspectPhysicalQueueJob,
   PhysicalQueueExecutor, printerIsIdle, transportJournalPath,
 } from '../../../scripts/physical-queue-bridge.ts';
-import { reviewPhysicalTicket, runGuidedPhysicalTicket } from '../../../scripts/physical-queue-operator.ts';
+import { reviewPhysicalTicket, runGuidedPhysicalTicket, runPhysicalBooth } from '../../../scripts/physical-queue-operator.ts';
 import { submission } from './fixtures/submission.ts';
 
 const sha = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -100,6 +100,19 @@ function guided(fixture, onPreview, onReview) {
 }
 
 describe('physical queue bridge', () => {
+  it('reports the printer connection error before announcing an empty booth is listening', async () => {
+    const onState = vi.fn();
+    const wait = vi.fn();
+    const claimNextSubmission = vi.fn();
+    await expect(runPhysicalBooth({
+      cloud: { inspectNextSubmission: async () => ({ kind: 'empty' }), claimNextSubmission },
+      openSession: async () => { throw new Error('PixCut not found on USB'); },
+    }, { signal: new AbortController().signal, onState, wait })).rejects.toThrow('PixCut not found on USB');
+    expect(onState).not.toHaveBeenCalled();
+    expect(wait).not.toHaveBeenCalled();
+    expect(claimNextSubmission).not.toHaveBeenCalled();
+  });
+
   it('refuses a reused journal and never publishes an unrelated pending ticket in exact-ticket mode', async () => {
     const f = await fixture();
     try {
@@ -229,6 +242,67 @@ describe('physical queue bridge', () => {
       expect(options.openStore).not.toHaveBeenCalled();
       expect(f.transport.declareCombo).not.toHaveBeenCalled();
       expect(options.onReview).not.toHaveBeenCalled();
+    } finally { await f.cleanup(); }
+  }, 30_000);
+
+  it('keeps listening across an empty and held queue and prints one later approved ticket', async () => {
+    const f = await fixture();
+    try {
+      const onPreview = vi.fn(async preview => {
+        expect(preview.queueNumber).toBe(f.claim.submission.queueNumber);
+        expect(sha(preview.jpeg)).toBe(f.expected.jpegSha256);
+        expect(f.cloud.claimNextSubmission).not.toHaveBeenCalled();
+        expect(f.transport.declareCombo).not.toHaveBeenCalled();
+        return true;
+      });
+      const onReview = vi.fn(async review => {
+        expect(review.printerJobId).toBe(37);
+        expect(f.transport.declareCombo).toHaveBeenCalledTimes(1);
+        expect(f.cloud.completeExecution).not.toHaveBeenCalled();
+        return true;
+      });
+      const { options } = guided(f, onPreview, onReview);
+      const held = { kind: 'held', submissionId: 'earlier-held-ticket' };
+      let polledAfterCompletion = false;
+      f.cloud.inspectNextSubmission
+        .mockResolvedValueOnce({ kind: 'empty' })
+        .mockResolvedValueOnce(held)
+        .mockResolvedValueOnce(held)
+        .mockImplementation(async () => {
+          if (f.cloud.completeExecution.mock.calls.length > 0) {
+            polledAfterCompletion = true;
+            return { kind: 'empty' };
+          }
+          return { kind: 'queued', submission: { ...f.claim.submission, publicStatus: 'queued' } };
+        });
+      const controller = new AbortController();
+      const onState = vi.fn(state => {
+        if (state.kind === 'listening') expect(f.inspectSession).toHaveBeenCalled();
+      });
+      const wait = vi.fn(async signal => {
+        expect(signal).toBe(controller.signal);
+        expect(wait.mock.calls.length).toBeLessThan(8);
+        if (f.cloud.inspectNextSubmission.mock.calls.length <= 3) {
+          expect(f.cloud.claimNextSubmission).not.toHaveBeenCalled();
+          expect(f.cloud.beginExecution).not.toHaveBeenCalled();
+          expect(f.transport.declareCombo).not.toHaveBeenCalled();
+        }
+        if (polledAfterCompletion) controller.abort();
+      });
+
+      await runPhysicalBooth(options, { signal: controller.signal, wait, onState });
+
+      const states = onState.mock.calls.map(([state]) => state);
+      expect(states.slice(0, 3)).toEqual([
+        { kind: 'listening' }, held, { kind: 'completed', submissionId: f.id },
+      ]);
+      expect(states.filter(state => state.kind === 'held')).toEqual([held]);
+      expect(polledAfterCompletion).toBe(true);
+      expect(onPreview).toHaveBeenCalledTimes(1);
+      expect(onReview).toHaveBeenCalledTimes(1);
+      expect(f.cloud.claimNextSubmission).toHaveBeenCalledTimes(1);
+      expect(f.transport.declareCombo).toHaveBeenCalledTimes(1);
+      expect(f.cloud.completeExecution).toHaveBeenCalledTimes(1);
     } finally { await f.cleanup(); }
   }, 30_000);
 

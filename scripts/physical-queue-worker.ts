@@ -15,11 +15,12 @@ import {
   completeObservedPhysicalJob, inspectPhysicalQueueJob, sendPhysicalQueueJob, type PhysicalConnection,
 } from './physical-queue-bridge.ts';
 import {
-  physicalWorkerJournalPath, reviewPhysicalTicket, runGuidedPhysicalTicket, validPhysicalSubmissionId,
+  physicalWorkerJournalPath, reviewPhysicalTicket, runGuidedPhysicalTicket, runPhysicalBooth, validPhysicalSubmissionId,
 } from './physical-queue-operator.ts';
 
 const usage = `Mac physical queue
 
+  --action booth                        Watch the queue and approve each sheet
   --action next                         Preview and approve one queued sheet
   --action inspect --submission ID      Read the Mac's print and QC checkpoints
   --action review --submission ID       Record physical QC or sync a saved pass
@@ -37,34 +38,60 @@ const openSession: PhysicalConnection['openSession'] = async () => {
   return open({ usbModule: { findByIds } });
 };
 
-async function ask(message: string) {
+async function ask(message: string, controller?: AbortController) {
+  if (controller?.signal.aborted) return '';
   const prompt = createInterface({ input: process.stdin, output: process.stdout });
+  if (controller) prompt.on('SIGINT', () => controller.abort());
   try {
-    return (await prompt.question(message)).trim();
+    const answer = controller
+      ? await prompt.question(message, { signal: controller.signal })
+      : await prompt.question(message);
+    return answer.trim();
+  } catch (cause) {
+    if (controller?.signal.aborted && cause instanceof Error && cause.name === 'AbortError') return '';
+    throw cause;
   } finally {
     prompt.close();
   }
 }
 
-async function onPreview({ queueNumber, jpeg, cutPaths }: { queueNumber: number; jpeg: Uint8Array; cutPaths: number }) {
+async function onPreview(
+  { queueNumber, jpeg, cutPaths }: { queueNumber: number; jpeg: Uint8Array; cutPaths: number },
+  controller?: AbortController,
+) {
   const directory = await mkdtemp(path.join(tmpdir(), 'natcut-queue-preview-'));
   const image = path.join(directory, 'print.jpg');
   try {
     await writeFile(image, jpeg, { flag: 'wx', mode: 0o600 });
     console.log(`Ticket #${queueNumber} has ${cutPaths} cut paths. Preview: ${image}`);
     if (process.platform === 'darwin') await runFile('/usr/bin/open', ['-a', 'Preview', image]).catch(() => undefined);
-    return await ask(`Review the preview and load one fresh 4×7 sticker sheet. Type PRINT ${queueNumber} to send it, or press Return to skip.\n> `) === `PRINT ${queueNumber}`;
+    const alternative = controller ? 'pause the booth' : 'skip';
+    return await ask(
+      `Review the preview and load one fresh 4×7 sticker sheet. Type PRINT ${queueNumber} to send it, or press Return to ${alternative}.\n> `,
+      controller,
+    ) === `PRINT ${queueNumber}`;
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 }
 
-async function onReview({ queueNumber, printerJobId }: { queueNumber: number; printerJobId: number }) {
-  return await ask(`Ticket #${queueNumber} (printer job ${printerJobId}). After the sheet ejects, check colour alignment, cut alignment, and whether the stickers peel cleanly. Type PASS ${queueNumber} only if all three pass, or press Return to leave it on hold.\n> `) === `PASS ${queueNumber}`;
+async function onReview({ queueNumber, printerJobId }: { queueNumber: number; printerJobId: number }, controller?: AbortController) {
+  return await ask(
+    `Ticket #${queueNumber} (printer job ${printerJobId}). After the sheet ejects, check colour alignment, cut alignment, and whether the stickers peel cleanly. Type PASS ${queueNumber} only if all three pass, or press Return to leave it on hold.\n> `,
+    controller,
+  ) === `PASS ${queueNumber}`;
 }
 
 function ticketCommand(id: string, action: 'inspect' | 'review' = 'review') {
   return `npm run worker:cloud:physical -- --action ${action} --submission ${id}`;
+}
+
+function showQueueHold(submissionId: string | null) {
+  if (submissionId && validPhysicalSubmissionId(submissionId)) {
+    console.log(`Printing is held by ticket ${submissionId}. Check its local record with:\n${ticketCommand(submissionId, 'inspect')}`);
+  } else {
+    console.log('The queue has an active slot with an invalid ticket ID. Check the worker slot.');
+  }
 }
 
 type GuidedResult = Awaited<ReturnType<typeof runGuidedPhysicalTicket>>;
@@ -75,11 +102,7 @@ function showGuidedResult(result: GuidedResult) {
       console.log('The print queue is empty.');
       return;
     case 'held':
-      if (result.submissionId && validPhysicalSubmissionId(result.submissionId)) {
-        console.log(`The queue is held by ticket ${result.submissionId}. Check its local record with:\n${ticketCommand(result.submissionId, 'inspect')}`);
-      } else {
-        console.log('The queue has an active slot with an invalid ticket ID. Check the worker slot.');
-      }
+      showQueueHold(result.submissionId);
       break;
     case 'print_not_confirmed':
       console.log('The ticket is still available in the queue.');
@@ -103,6 +126,35 @@ function showGuidedResult(result: GuidedResult) {
   process.exitCode = 1;
 }
 
+async function runBoothInTerminal(options: Parameters<typeof runPhysicalBooth>[0]) {
+  const controller = new AbortController();
+  const stop = () => controller.abort();
+  process.once('SIGINT', stop);
+  process.once('SIGTERM', stop);
+  console.log('Opening the NatCut booth. Press Ctrl+C to stop listening.');
+  try {
+    const outcome = await runPhysicalBooth({
+      ...options,
+      onPreview: sheet => onPreview(sheet, controller),
+      onReview: sheet => onReview(sheet, controller),
+    }, {
+      signal: controller.signal,
+      onState(state) {
+        if (state.kind === 'listening') console.log('PixCut is idle. Listening for new print tickets.');
+        if (state.kind === 'held') showQueueHold(state.submissionId);
+        if (state.kind === 'completed') showGuidedResult(state);
+      },
+    });
+    if (outcome) showGuidedResult(outcome);
+  } catch (cause) {
+    if (!(controller.signal.aborted && cause instanceof Error && cause.name === 'AbortError')) throw cause;
+  } finally {
+    process.off('SIGINT', stop);
+    process.off('SIGTERM', stop);
+  }
+  console.log('Booth session ended.');
+}
+
 async function main() {
   const { values } = parseArgs({
     args: process.argv.slice(2), strict: true, allowPositionals: false,
@@ -116,13 +168,14 @@ async function main() {
     return;
   }
   const { action, submission } = values;
-  if (!action || !['next', 'inspect', 'review', 'send', 'complete'].includes(action)) throw new Error(usage);
+  if (!action || !['booth', 'next', 'inspect', 'review', 'send', 'complete'].includes(action)) throw new Error(usage);
+  const queueSelectsTicket = action === 'next' || action === 'booth';
   const exact = action === 'send' || action === 'complete';
-  if (action !== 'next' && (!submission || !validPhysicalSubmissionId(submission))) {
+  if (!queueSelectsTicket && (!submission || !validPhysicalSubmissionId(submission))) {
     throw new Error('A valid --submission ID is required.');
   }
-  if (action === 'next' && submission !== undefined) throw new Error('The queue selects the next ticket.');
-  if ((action === 'next' || action === 'review') && (!process.stdin.isTTY || !process.stdout.isTTY)) {
+  if (queueSelectsTicket && submission !== undefined) throw new Error('The queue selects the next ticket.');
+  if ((queueSelectsTicket || action === 'review') && (!process.stdin.isTTY || !process.stdout.isTTY)) {
     throw new Error('Run this action in an interactive terminal to confirm the physical sheet.');
   }
   if (exact && (!exactHash.test(values.bundle ?? '') || !exactHash.test(values.jpeg ?? '') || !exactHash.test(values.plt ?? ''))) {
@@ -176,13 +229,14 @@ async function main() {
   const admin = initializeApp({ projectId: target.projectId }, 'natcut-physical-queue');
   try {
     const cloud = createFirestoreCloudQueue(getFirestore(admin, target.databaseId));
-    if (action === 'next') {
+    if (queueSelectsTicket) {
       const artifactReader = createGcsArtifactReader(getStorage(admin).bucket(target.artifactBucket));
-      const result = await runGuidedPhysicalTicket({
+      const options = {
         ...context, cloud, artifactReader, openStore, openSession, onPreview, onReview,
-        onTransfer: queueNumber => console.log(`The printer received ticket #${queueNumber}.`),
-      });
-      showGuidedResult(result);
+        onTransfer: (queueNumber: number) => console.log(`The printer received ticket #${queueNumber}.`),
+      };
+      if (action === 'booth') await runBoothInTerminal(options);
+      else showGuidedResult(await runGuidedPhysicalTicket(options));
       return;
     }
 

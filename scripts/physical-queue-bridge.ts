@@ -58,6 +58,15 @@ async function requireIdlePrinter(session: UsbSession, inspectSession?: Physical
   return proof;
 }
 
+export async function checkPhysicalPrinter({ openSession, inspectSession }: PhysicalConnection) {
+  const session = await openSession();
+  try {
+    return await requireIdlePrinter(session, inspectSession);
+  } finally {
+    await session.close();
+  }
+}
+
 export function transportJournalPath(directory: string, submissionId: string): string {
   if (!path.isAbsolute(directory) || !submissionId) throw new Error('A durable absolute physical journal directory and submission ID are required.');
   return path.join(directory, `${createHash('sha256').update(submissionId).digest('hex')}.sqlite`);
@@ -169,17 +178,12 @@ export async function sendPhysicalQueueJob(options: PhysicalWorkerContext & Phys
   artifactReader: ArtifactReader;
   onPrinterPreflight?: (snapshot: PrinterIdleProof) => void;
 }): Promise<{ stage: 'preparation' | 'execution'; result: WorkerResult; transferResult?: TransportAttemptResult }> {
-  const { store, expected, openSession, inspectSession } = options;
+  const { store, expected } = options;
   assertFreshPhysicalSendJournal(store);
   // Check the printer before claiming a cloud slot. The executor checks it
   // again while holding the same USB session used for the declaration.
-  const session = await openSession();
-  try {
-    const snapshot = await requireIdlePrinter(session, inspectSession);
-    options.onPrinterPreflight?.(snapshot);
-  } finally {
-    await session.close();
-  }
+  const snapshot = await checkPhysicalPrinter(options);
+  options.onPrinterPreflight?.(snapshot);
   const deps = { ...options, expectedSubmissionId: expected.submissionId };
   const prepared = await prepareNextWorkerJob(deps, {
     recoverCompletion: false, ...(options.reviewedHead ? { reviewedHead: options.reviewedHead } : {}),

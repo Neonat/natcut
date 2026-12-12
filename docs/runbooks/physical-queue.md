@@ -1,18 +1,20 @@
 # Mac physical queue handoff
 
-## Print the next ticket
+## Start the booth
 
 Run this in Terminal on the booth Mac with its NatCut worker credentials:
 
 ~~~sh
-npm run worker:cloud:physical -- --action next
+npm run worker:cloud:physical -- --action booth
 ~~~
+
+Keep the terminal open. With an empty queue, it checks that the PixCut is idle and shows **Listening for new print tickets**. Start this session before handing out the QR code. If the queue is held, the terminal shows the active ticket and its inspection command.
 
 1. Check the ticket number and artwork in Preview. The visitor can still leave the queue while the preview is open.
 2. Load a fresh 4×7 sticker sheet and type the displayed `PRINT` confirmation. The worker reserves the slot only if the preview still matches the head of the queue.
 3. Once the sheet ejects, check colour registration, cut alignment, and whether the stickers peel cleanly. Type the displayed `PASS` confirmation when all three pass. The app shows the ticket as ready after the cloud acknowledges it.
 
-The command handles one ticket at a time. Run it again for the next sheet. It uses the `devfest-macbook` worker ID and keeps each worker journal and its transport checkpoints under `~/Library/Application Support/NatCut` by default. Keep the same worker ID and journal paths when recovering a ticket.
+The booth keeps listening after each confirmed pickup status. Press Return at an approval prompt to pause, or Ctrl+C to stop the session. For a single sheet, use `--action next`. The worker uses the `devfest-macbook` ID and keeps each worker journal and its transport checkpoints under `~/Library/Application Support/NatCut` by default. Keep the same worker ID and journal paths when recovering a ticket.
 
 ## Inspect or finish an existing ticket
 
@@ -47,4 +49,4 @@ export NATCUT_PHYSICAL_JOURNAL_DIR="$HOME/Library/Application Support/NatCut/phy
 
 After a fully acknowledged upload, the ticket stays `printing`. Inspect the ejected sheet for colour and ribbon registration, cut alignment, and clean peeling. Only after all pass, run `npm run worker:cloud:physical -- --action complete` with the same four identity/hash arguments and `--confirm 'PASS COLOR CUT PEEL'`. This records a durable physical pass and publishes the exact fenced `ready` transition. The completion action never opens USB and can safely retry a lost cloud response.
 
-If transfer acknowledgement, printer state, or physical quality is uncertain, stop. Preserve both SQLite files and the sheet; do not rerun `send`. The ticket and worker slot remain held for operator reconciliation. No automatic polling or next-ticket claim occurs in this command.
+If transfer acknowledgement, printer state, or physical quality is uncertain, preserve both SQLite files and the sheet. The ticket and worker slot remain held for operator reconciliation.
