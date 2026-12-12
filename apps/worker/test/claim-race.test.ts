@@ -164,4 +164,52 @@ emulatorDescribe('cloud claim race', () => {
     await expect(cloud.recoverClaim('smoke-worker', 'different-ticket')).rejects.toThrow(/expected.*different-ticket/i);
     expect((await firestore.doc(`workerSlots/${eventId}`).get()).get('submissionId')).toBe('smoke-expected');
   });
+
+  it('previews without writes and refuses an edited or cancelled head before taking the slot', async () => {
+    const eventId = 'operator-preview';
+    const original = { ...submission('preview-head'), eventId };
+    const follower = { ...submission('preview-follower', 3), eventId };
+    const head = firestore.doc('submissions/' + original.id);
+    const second = firestore.doc('submissions/' + follower.id);
+    const slot = firestore.doc('workerSlots/' + eventId);
+    await Promise.all([head.set(original), second.set(follower)]);
+    const cloud = createFirestoreCloudQueue(firestore, undefined, eventId);
+    const preview = await cloud.inspectNextSubmission();
+    expect(preview).toMatchObject({ kind: 'queued', submission: { id: original.id, publicStatus: 'queued' } });
+    expect((await head.get()).get('workerLease')).toBeUndefined();
+    expect((await slot.get()).exists).toBe(false);
+    if (preview.kind !== 'queued' || !preview.submission.artifact) throw new Error('Expected the previewed artifact');
+    const approved = {
+      submissionId: preview.submission.id, queueNumber: preview.submission.queueNumber,
+      manifestHash: preview.submission.manifestHash, validation: preview.submission.validation,
+      receipt: preview.submission.artifact,
+    };
+    await head.update({ queueNumber: 2 });
+    await expect(cloud.claimNextSubmission('preview-mac', approved)).rejects.toThrow(/previewed ticket changed/);
+    await head.update({ queueNumber: 1, 'artifact.generation': '2' });
+    await expect(cloud.claimNextSubmission('preview-mac', approved)).rejects.toThrow(/previewed ticket changed/);
+    expect((await head.get()).get('publicStatus')).toBe('queued');
+    await head.update({ publicStatus: 'cancelled' });
+    await expect(cloud.claimNextSubmission('preview-mac', approved)).rejects.toThrow(/queue selected preview-follower/);
+    expect((await slot.get()).exists).toBe(false);
+    expect((await second.get()).get('publicStatus')).toBe('queued');
+  });
+
+  it('keeps a follower queued while a slot or orphaned print is active', async () => {
+    const eventId = 'operator-active';
+    const printing = { ...submission('already-printing'), eventId, publicStatus: 'printing' };
+    const next = { ...submission('queued-follower', 2), eventId };
+    const slot = firestore.doc('workerSlots/' + eventId);
+    await Promise.all([
+      firestore.doc('submissions/' + printing.id).set(printing),
+      firestore.doc('submissions/' + next.id).set(next),
+      slot.set({ submissionId: printing.id, workerId: 'active-mac' }),
+    ]);
+    const cloud = createFirestoreCloudQueue(firestore, undefined, eventId);
+    expect(await cloud.inspectNextSubmission()).toEqual({ kind: 'held', submissionId: printing.id });
+    expect(await cloud.claimNextSubmission('preview-mac')).toBeNull();
+    await slot.delete();
+    expect(await cloud.inspectNextSubmission()).toEqual({ kind: 'held', submissionId: printing.id });
+    await expect(cloud.claimNextSubmission('preview-mac')).rejects.toThrow(/worker slot/i);
+  });
 });

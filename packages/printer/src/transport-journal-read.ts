@@ -79,13 +79,14 @@ export function parseTransportAttemptRow(input: unknown) {
   return { attempt, expectedFrames };
 }
 
-export function openTransportJournalDatabase(file: string, fileMustExist: boolean) {
+export function openTransportJournalDatabase(file: string, fileMustExist: boolean, readOnly = false) {
   if (typeof file !== 'string' || !isAbsolute(file) || file !== file.trim() || file.includes('\0')) {
     throw new Error('The transport attempt journal requires an absolute file path.');
   }
-  const database = new Database(file, { fileMustExist });
+  const database = new Database(file, { fileMustExist, readonly: readOnly });
   try {
     database.pragma('busy_timeout = 5000');
+    if (readOnly) return database;
     if (database.pragma('journal_mode = WAL', { simple: true }) !== 'wal') {
       throw new Error('The transport attempt journal requires SQLite WAL mode.');
     }

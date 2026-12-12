@@ -1,8 +1,40 @@
 # Mac physical queue handoff
 
-The cloud submission service only queues immutable jobs. On the booth Mac, use the one-shot physical worker for one named submission after confirming a fresh 4×7 sheet is loaded and reviewing the offline JPEG and PLT. Never use `worker:cloud:sim` for a live order: it advances statuses with no physical printer.
+## Start the booth
 
-Set these variables to the production NatCut resources and durable local files. Keep the same worker ID and paths when recovering this ticket. Give each new ticket a fresh `NATCUT_SQLITE_PATH`; a prior ticket's journal must never be reused for a new physical send:
+Run this in Terminal on the booth Mac with its NatCut worker credentials:
+
+~~~sh
+npm run worker:cloud:physical -- --action booth
+~~~
+
+Keep the terminal open. With an empty queue, it checks that the PixCut is idle and shows **Listening for new print tickets**. Start this session before handing out the QR code. If the queue is held, the terminal shows the active ticket and its inspection command.
+
+1. Check the ticket number and artwork in Preview. The visitor can still leave the queue while the preview is open.
+2. Load a fresh 4×7 sticker sheet and type the displayed `PRINT` confirmation. The worker reserves the slot only if the preview still matches the head of the queue.
+3. Once the sheet ejects, check colour registration, cut alignment, and whether the stickers peel cleanly. Type the displayed `PASS` confirmation when all three pass. The app shows the ticket as ready after the cloud acknowledges it.
+
+The booth keeps listening after each confirmed pickup status. Press Return at an approval prompt to pause, or Ctrl+C to stop the session. For a single sheet, use `--action next`. The worker uses the `devfest-macbook` ID and keeps each worker journal and its transport checkpoints under `~/Library/Application Support/NatCut` by default. Keep the same worker ID and journal paths when recovering a ticket.
+
+## Inspect or finish an existing ticket
+
+The guided command prints the submission ID if a ticket needs attention. Use that ID to inspect the local transfer and QC without connecting to Firebase or the printer:
+
+~~~sh
+npm run worker:cloud:physical -- --action inspect --submission <id>
+~~~
+
+After a fully acknowledged upload, resume inspection or sync a recorded pass with:
+
+~~~sh
+npm run worker:cloud:physical -- --action review --submission <id>
+~~~
+
+The review action opens no USB session. A pass recorded during an outage stays on the Mac, so running `review` again only syncs the existing result. If framing or physical quality is uncertain, keep the ticket on hold and preserve both journals. Use the physical worker for live orders and the simulator for rehearsals.
+
+## Send an exact packet
+
+Set these variables to use the original hash based commands. Give each submission its own worker SQLite file.
 
 ```sh
 export NATCUT_PROJECT_ID=sprout-dev-66f08
@@ -17,4 +49,4 @@ export NATCUT_PHYSICAL_JOURNAL_DIR="$HOME/Library/Application Support/NatCut/phy
 
 After a fully acknowledged upload, the ticket stays `printing`. Inspect the ejected sheet for colour and ribbon registration, cut alignment, and clean peeling. Only after all pass, run `npm run worker:cloud:physical -- --action complete` with the same four identity/hash arguments and `--confirm 'PASS COLOR CUT PEEL'`. This records a durable physical pass and publishes the exact fenced `ready` transition. The completion action never opens USB and can safely retry a lost cloud response.
 
-If transfer acknowledgement, printer state, or physical quality is uncertain, stop. Preserve both SQLite files and the sheet; do not rerun `send`. The ticket and worker slot remain held for operator reconciliation. No automatic polling or next-ticket claim occurs in this command.
+If transfer acknowledgement, printer state, or physical quality is uncertain, preserve both SQLite files and the sheet. The ticket and worker slot remain held for operator reconciliation.

@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { SubmissionSchema, manifestHash, type ArtifactReceipt, type Submission } from '@natcut/domain';
-import type { Firestore } from 'firebase-admin/firestore';
+import type { CollectionReference, DocumentSnapshot, Firestore, Transaction } from 'firebase-admin/firestore';
 
 export class InvalidClaimError extends Error {
   readonly submissionId: string;
@@ -12,7 +12,13 @@ export class InvalidClaimError extends Error {
 
 export class UnexpectedSubmissionError extends Error {
   constructor(readonly expectedSubmissionId: string, readonly actualSubmissionId: string) {
-    super(`Smoke worker expected submission ${expectedSubmissionId}, but queue selected ${actualSubmissionId}.`);
+    super(`Worker expected submission ${expectedSubmissionId}, but queue selected ${actualSubmissionId}.`);
+  }
+}
+
+export class QueuePreviewChangedError extends Error {
+  constructor(readonly submissionId: string) {
+    super('The previewed ticket changed. Refresh the queue and review its current sheet.');
   }
 }
 
@@ -61,6 +67,25 @@ export type ClaimedSubmission = {
 
 export type ExecutionEvidence = Pick<Submission, 'manifestHash' | 'validation'> & { receipt: ArtifactReceipt };
 
+export type ReviewedQueueHead = ExecutionEvidence & Pick<Submission, 'queueNumber'> & { submissionId: string };
+type ExpectedSubmission = string | ReviewedQueueHead;
+
+function expectedId(expected: ExpectedSubmission) {
+  return typeof expected === 'string' ? expected : expected.submissionId;
+}
+
+async function assertExpectedHead(document: DocumentSnapshot, eventId: string, expected?: ExpectedSubmission) {
+  if (!expected) return;
+  if (expectedId(expected) !== document.id) throw new UnexpectedSubmissionError(expectedId(expected), document.id);
+  if (typeof expected === 'string') return;
+  const submission = readClaimRecord(document.id, document.data(), eventId);
+  if (!submission || submission.queueNumber !== expected.queueNumber ||
+      submission.manifestHash !== expected.manifestHash || await manifestHash(submission.manifest) !== expected.manifestHash ||
+      !isDeepStrictEqual(submission.artifact, expected.receipt) || !isDeepStrictEqual(submission.validation, expected.validation)) {
+    throw new QueuePreviewChangedError(document.id);
+  }
+}
+
 export type CompletionEvidence = ExecutionEvidence & {
   submissionId: string;
   eventId: string;
@@ -87,6 +112,26 @@ function invalidQueuedSubmission(
   return null;
 }
 
+async function findOrphanedJob(transaction: Transaction, submissions: CollectionReference, eventId: string) {
+  const snapshot = await transaction.get(submissions
+    .where('eventId', '==', eventId)
+    .where('publicStatus', 'in', ['next', 'printing'])
+    .select('queueNumber').limit(1));
+  return snapshot.docs[0];
+}
+
+async function findQueuedHead(transaction: Transaction, submissions: CollectionReference, eventId: string) {
+  const queued = submissions.where('eventId', '==', eventId).where('publicStatus', '==', 'queued');
+  // An orderBy query omits documents without a queue number, so audit the
+  // bounded active queue before selecting a head.
+  const integrity = await transaction.get(queued.select('queueNumber').limit(queueIntegrityScanLimit + 1));
+  const invalid = integrity.size > queueIntegrityScanLimit
+    ? integrity.docs.map((document) => document.id).sort()[0] ?? null
+    : invalidQueuedSubmission(integrity.docs);
+  if (invalid) throw new InvalidClaimError(invalid);
+  return (await transaction.get(queued.orderBy('queueNumber', 'asc').limit(1))).docs[0];
+}
+
 function isIsoTimestamp(value: unknown): value is string {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return false;
   const parsed = new Date(value);
@@ -94,8 +139,8 @@ function isIsoTimestamp(value: unknown): value is string {
 }
 
 export interface CloudQueue {
-  recoverClaim(workerId: string, expectedSubmissionId?: string): Promise<ClaimedSubmission | null>;
-  claimNextSubmission(workerId: string, expectedSubmissionId?: string): Promise<ClaimedSubmission | null>;
+  recoverClaim(workerId: string, expected?: ExpectedSubmission): Promise<ClaimedSubmission | null>;
+  claimNextSubmission(workerId: string, expected?: ExpectedSubmission): Promise<ClaimedSubmission | null>;
   beginExecution(
     submissionId: string,
     workerId: string,
@@ -106,23 +151,46 @@ export interface CloudQueue {
   completeExecution(evidence: CompletionEvidence, updatedAt: string): Promise<CompletionOutcome>;
 }
 
+export type QueueInspection =
+  | { kind: 'empty' }
+  | { kind: 'held'; submissionId: string | null }
+  | { kind: 'queued'; submission: Submission };
+
 export function createFirestoreCloudQueue(
   firestore: Firestore,
   now: () => string = () => new Date().toISOString(),
   eventId = 'devfest-sg',
-): CloudQueue {
+): CloudQueue & { inspectNextSubmission(): Promise<QueueInspection> } {
   const submissions = firestore.collection('submissions');
   const slot = firestore.collection('workerSlots').doc(eventId);
   return {
-    async recoverClaim(workerId, expectedSubmissionId) {
+    async inspectNextSubmission() {
+      return firestore.runTransaction(async (transaction): Promise<QueueInspection> => {
+        const slotSnapshot = await transaction.get(slot);
+        if (slotSnapshot.exists) {
+          const id: unknown = slotSnapshot.get('submissionId');
+          return { kind: 'held', submissionId: typeof id === 'string' ? id : null };
+        }
+        const orphan = await findOrphanedJob(transaction, submissions, eventId);
+        if (orphan) return { kind: 'held', submissionId: orphan.id };
+        const document = await findQueuedHead(transaction, submissions, eventId);
+        if (!document) return { kind: 'empty' };
+        const submission = readClaimRecord(document.id, document.data(), eventId);
+        if (!submission) throw new InvalidClaimError(document.id);
+        return { kind: 'queued', submission };
+      }, { readOnly: true });
+    },
+
+    async recoverClaim(workerId, expected) {
       return firestore.runTransaction(async (transaction) => {
         const slotSnapshot = await transaction.get(slot);
         if (!slotSnapshot.exists || slotSnapshot.data()?.workerId !== workerId) return null;
         const submissionId = String(slotSnapshot.data()?.submissionId);
-        if (expectedSubmissionId && submissionId !== expectedSubmissionId) {
-          throw new UnexpectedSubmissionError(expectedSubmissionId, submissionId);
+        if (expected && submissionId !== expectedId(expected)) {
+          throw new UnexpectedSubmissionError(expectedId(expected), submissionId);
         }
         const submissionSnapshot = await transaction.get(submissions.doc(submissionId));
+        await assertExpectedHead(submissionSnapshot, eventId, expected);
         const submission = readClaimRecord(submissionSnapshot.id, submissionSnapshot.data(), eventId);
         if (!submission) throw new InvalidClaimError(submissionSnapshot.id);
         return {
@@ -137,40 +205,15 @@ export function createFirestoreCloudQueue(
       });
     },
 
-    async claimNextSubmission(workerId, expectedSubmissionId) {
+    async claimNextSubmission(workerId, expected) {
       const claimed = await firestore.runTransaction(async (transaction) => {
         const slotSnapshot = await transaction.get(slot);
         if (slotSnapshot.exists) return null;
-        const orphanedNext = await transaction.get(
-          submissions
-            .where('eventId', '==', eventId)
-            .where('publicStatus', '==', 'next')
-            .select('queueNumber')
-            .limit(1),
-        );
-        if (orphanedNext.docs[0]) throw new InvalidClaimError(orphanedNext.docs[0].id);
-        const queuedBase = submissions
-          .where('eventId', '==', eventId)
-          .where('publicStatus', '==', 'queued');
-        // Firestore ordering omits documents that do not contain the ordered field. Audit the
-        // bounded active queue first so a malformed invisible record cannot release its follower.
-        const integrity = await transaction.get(
-          queuedBase.select('queueNumber').limit(queueIntegrityScanLimit + 1),
-        );
-        const invalid = integrity.size > queueIntegrityScanLimit
-          ? integrity.docs.map((document) => document.id).sort()[0] ?? null
-          : invalidQueuedSubmission(integrity.docs);
-        if (invalid) throw new InvalidClaimError(invalid);
-        const queued = await transaction.get(
-          queuedBase
-            .orderBy('queueNumber', 'asc')
-            .limit(1),
-        );
-        const document = queued.docs[0];
+        const orphan = await findOrphanedJob(transaction, submissions, eventId);
+        if (orphan) throw new InvalidClaimError(orphan.id);
+        const document = await findQueuedHead(transaction, submissions, eventId);
         if (!document) return null;
-        if (expectedSubmissionId && document.id !== expectedSubmissionId) {
-          throw new UnexpectedSubmissionError(expectedSubmissionId, document.id);
-        }
+        await assertExpectedHead(document, eventId, expected);
         const claimedAt = now();
         transaction.update(document.ref, {
           publicStatus: 'next',

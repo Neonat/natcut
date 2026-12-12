@@ -220,15 +220,10 @@ The simulator rehearsal covers pickup, privacy, recovery and serialized queue be
 ```bash
 gcloud auth application-default login \
   --impersonate-service-account=natcut-worker@sprout-dev-66f08.iam.gserviceaccount.com
-NATCUT_PROJECT_ID=sprout-dev-66f08 \
-NATCUT_DATABASE_ID=natcut \
-NATCUT_ARTIFACT_BUCKET=sprout-dev-66f08-natcut-artifacts \
-NATCUT_SQLITE_PATH="$PWD/.local/natcut-worker.sqlite" \
-NATCUT_WORKER_ID=devfest-macbook \
-npm run worker:cloud:sim
+npm run worker:cloud:physical -- --action booth
 ```
 
-This cloud worker uses only `SimulatedPrinter`; it does not import or open the USB printer bridge. It processes one queue record at a time and stops if a job needs operator reconciliation.
+Keep this terminal open during a demo. The Mac listens for new tickets, previews one sheet at a time, and asks the operator to confirm the loaded sheet and inspect the result. For startup and recovery, see the [physical queue runbook](docs/runbooks/physical-queue.md). Use `npm run rehearsal:sim` for a local rehearsal.
 
 Run verification independently:
 

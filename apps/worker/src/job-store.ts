@@ -98,10 +98,10 @@ function uploadPhaseFor(state: LocalJobState): UploadPhase | null {
 export class JobStore {
   private readonly database: Database.Database;
 
-  constructor(path: string) {
-    this.database = new Database(path);
+  constructor(path: string, { existingOnly = false, readOnly = false } = {}) {
+    this.database = new Database(path, { fileMustExist: existingOnly || readOnly, readonly: readOnly });
     this.database.pragma('busy_timeout = 5000');
-    this.initialize();
+    if (!readOnly) this.initialize();
   }
 
   initialize() {
